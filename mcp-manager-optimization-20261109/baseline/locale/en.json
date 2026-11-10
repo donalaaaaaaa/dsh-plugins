@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MCP manager",
+    "description": "Configure remote MCP servers and discover local MCP configs already on this machine."
+  }
+}

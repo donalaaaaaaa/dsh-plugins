@@ -1,0 +1,43 @@
+{
+	admin 127.0.0.1:2019
+	default_bind 172.19.49.197
+	auto_https disable_redirects
+}
+
+http://magpie.cl-ai.app {
+	bind 172.19.49.197
+	redir https://magpie.cl-ai.app{uri} 308
+}
+
+https://magpie.cl-ai.app {
+	bind 172.19.49.197
+	tls {
+		issuer acme {
+			dir https://acme-v02.api.letsencrypt.org/directory
+			disable_tlsalpn_challenge
+		}
+	}
+	header Cache-Control "no-store"
+
+	@api path /v1 /v1/* /mcp /mcp/*
+	handle @api {
+		reverse_proxy 127.0.0.1:3425 {
+			header_up Forwarded "for=unknown;proto=https"
+			header_up -True-Client-IP
+			header_up -Tailscale-User-Login
+			header_up -CF-Connecting-IP
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			flush_interval -1
+		}
+	}
+
+	handle {
+		reverse_proxy 127.0.0.1:3430 {
+			header_up -CF-Connecting-IP
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+			flush_interval -1
+		}
+	}
+}

@@ -1,0 +1,30 @@
+{
+  "name": "@deepseek-ai/dsh-desktop",
+  "description": "Electron desktop shell for a bundled dsh runtime and external plugins",
+  "version": "0.2.2-rc.1",
+  "private": true,
+  "license": "MIT",
+  "author": {
+    "name": "Hangzhou DeepSeek Artificial Intelligence Co., Ltd."
+  },
+  "type": "module",
+  "main": "lib/main.js",
+  "dependencies": {
+    "electron-updater": "^6.8.9",
+    "semver": "^7.8.5",
+    "ws": "^8.21.3",
+    "@deepseek-ai/dsh-api-gateway": "workspace:*",
+    "@deepseek-ai/cordis": "workspace:~"
+  },
+  "dshDesktopAppId": "com.deepseek.dsh",
+  "dshDesktopUpdateChannel": "nightly",
+  "dshMandatoryUpdatePolicy": {
+    "origin": "https://harness.deepseek.com",
+    "allowedPageOrigins": [
+      "https://harness.deepseek.com"
+    ],
+    "authentication": "anonymous"
+  },
+  "dshBuildCommit": "c59d10aff167ad7eefead4b3a9082fb57c8fbfe8",
+  "dshBuildDirty": false
+}

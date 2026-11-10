@@ -1,0 +1,31 @@
+{
+  "name": "@local/dsh-mcp-manager",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Left-sidebar MCP manager for remote HTTP servers and local discovery of existing MCP configs.",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "lib/http.js",
+    "lib/discover.js",
+    "lib/servers.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-locale"]
+    }
+  }
+}
