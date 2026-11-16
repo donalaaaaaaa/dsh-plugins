@@ -1,0 +1,65 @@
+{
+  "name": "dsh-cowork-code-prototype",
+  "version": "0.8.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./lib/index.js",
+    "./client": "./lib/client.js",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "dependencies": {
+    "@deepseek-ai/dsh-client-ui-chat": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-client-ui-conversation": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-credentials": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-experimental-api-speech-to-text": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-experimental-client-ui-voice-input": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-experimental-speech-to-text": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-experimental-speech-to-text-sensevoice": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-web": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-home-paths": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-session-format-catalog": "0.2.2-rc.3",
+    "@deepseek-ai/dsh-session": "0.2.2-rc.3",
+    "@deepseek-ai/schemastery": "3.19.0"
+  },
+  "dsh": {
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    },
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "diagnose": "node scripts/diagnose.mjs",
+    "test": "node --test tests/*test.*",
+    "test:ui": "PLAYWRIGHT_BROWSERS_PATH=/data/claude/tools/pw-browsers node tests/real-ui.mjs",
+    "test:stream": "PLAYWRIGHT_BROWSERS_PATH=/data/claude/tools/pw-browsers node tests/real-stream.mjs",
+    "test:motion": "PLAYWRIGHT_BROWSERS_PATH=/data/claude/tools/pw-browsers node tests/motion-ui.mjs",
+    "test:acceptance": "PLAYWRIGHT_BROWSERS_PATH=/data/claude/tools/pw-browsers node tests/v060-e2e.mjs",
+    "test:restore": "PLAYWRIGHT_BROWSERS_PATH=/data/claude/tools/pw-browsers node tests/restore-continue-e2e.mjs"
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "files": [
+    "lib",
+    "scripts",
+    "tests",
+    "cordis.patch.yml",
+    "README.md",
+    "MOTION.md",
+    "VERIFICATION.md",
+    "LICENSE",
+    "requirements.lock"
+  ]
+}

@@ -1,0 +1,6 @@
+const assert=require('node:assert/strict'),fs=require('node:fs'),vm=require('node:vm')
+const routes=[]
+let source=fs.readFileSync('lib/index.js','utf8').replace(/^import .*$/gm,'').replace(/^export /gm,'').replace(/^const Config=.*$/m,'')
+source+='\napply(ctx,{autoBackup:true,quietSeconds:60,remote:"gdrive:test"})'
+const sandbox={process:{cwd:()=>'/workspace',env:{DSH_HOME:'/isolated'}},resolveDshHome:()=>'/isolated',join:require('node:path').join,createAppService:async()=>({response:async()=>null}),createTrashService:()=>({}),createDataStore:()=>({}),dataResponse:()=>{},createExaSearchProvider:()=>({}),createDeepSeekSpeechProvider:()=>({}),EXA_DEFAULT_BASE_URL:'https://api.exa.ai',DEEPSEEK_ASR_DEFAULT_BASE_URL:'https://api.deepseek.com/v1/tools/asr',ctx:{connection:{fetch:{register:r=>routes.push(r)}},web:{registerSearchProvider:()=>{}},speechToText:{register:()=>{}},effect:fn=>fn(),get:()=>undefined}}
+Promise.resolve(vm.runInNewContext(source,sandbox)).then(()=>{for(const route of routes)assert.equal(route.requestBody,'buffered');for(const path of ['/api/cowork/jobs','/api/cowork/backups','/api/cowork/document'])assert.ok(routes.some(r=>r.path===path));console.log('authenticated job/document/settings route contracts passed')}).catch(e=>{console.error(e);process.exitCode=1})

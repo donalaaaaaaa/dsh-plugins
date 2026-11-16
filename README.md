@@ -15,3 +15,6 @@ Deployment scripts, Caddyfile, and environment management for local & cloud MCP 
 
 ### 4. `mcp-manager-optimization-20261109/`
 Optimization fragments and host runtime inspection utilities for the MCP manager panel.
+
+### 5. `dsh-cowork/`
+Cowork / Code plugin with native DSH sessions, document workspace, OCR, DOCX export, durable backups, and restore continuation.

@@ -1,0 +1,35 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, readFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createTrashService } from '../lib/chat-lifecycle.js'
+const home=await mkdtemp(join(tmpdir(),'cowork-lifecycle-'))
+const archived=new Set(['session-archived']),pinned=new Set(['session-pinned']),known=new Set(['session-chat','session-archived','session-pinned','session-running'])
+const registry={get archivedSessionIds(){return [...archived]},get pinnedSessionIds(){return [...pinned]},async archiveSession(id){if(!known.has(id))throw new Error('Unknown session');if(id==='session-running')throw new Error('Session active');archived.add(id);pinned.delete(id)},async unarchiveSession(id){archived.delete(id)},async pinSession(id){pinned.add(id)}}
+const service=createTrashService({dshHome:home,registry})
+assert.equal((await service.list()).length,0)
+await service.trash('session-chat')
+assert.deepEqual([...archived].sort(),['session-archived','session-chat'])
+assert.deepEqual((await service.list()).map(x=>x.sessionId),['session-chat'])
+await service.trash('session-chat')
+assert.equal((await service.list()).length,1)
+await service.restore('session-chat')
+assert.equal(archived.has('session-chat'),false)
+assert.equal(archived.has('session-archived'),true,'An unrelated archive stays archived')
+await service.trash('session-archived')
+await service.restore('session-archived')
+assert.equal(archived.has('session-archived'),true,'Restore preserves archive state before deletion')
+await service.trash('session-pinned')
+assert.equal(pinned.has('session-pinned'),false)
+await service.restore('session-pinned')
+assert.equal(pinned.has('session-pinned'),true)
+await assert.rejects(service.trash('session-running'),/active/)
+assert.equal((await service.list()).length,0)
+await assert.rejects(service.trash('../outside'))
+await assert.rejects(service.trash('session-missing'),/Unknown/)
+await Promise.all([service.trash('session-chat'),service.trash('session-pinned')])
+const saved=JSON.parse(await readFile(join(home,'storages','cowork-trash.json')))
+assert.equal(saved.items.length,2,'Concurrent deletions preserve both entries')
+await registry.unarchiveSession('session-chat')
+assert.equal((await service.list()).some(x=>x.sessionId==='session-chat'),false,'Native restore reconciles the trash marker')
+console.log('separate archive/trash, original state restore, idempotence, active refusal and concurrency passed')

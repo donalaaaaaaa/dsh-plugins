@@ -8,3 +8,7 @@ secret-drop/*
 !secret-drop/.gitkeep
 backups/
 *.bak
+artifacts/
+workspace/
+logs/
+.credentials*

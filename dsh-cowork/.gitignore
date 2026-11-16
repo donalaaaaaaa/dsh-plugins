@@ -1,0 +1,16 @@
+node_modules/
+artifacts/
+workspace/
+logs/
+*.log
+*.env
+!.env.example
+.credentials*
+__pycache__/
+.pytest_cache/
+.coverage
+*.pem
+*.key
+*.bak
+.DS_Store
+Thumbs.db
