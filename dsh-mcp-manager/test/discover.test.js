@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import test from 'node:test'
-import { discoverLocalMcp, DISCOVERY_LIMITS } from '../lib/discover.js'
+import { discoverLocalMcp, DISCOVERY_LIMITS, nativeNamespaceNames } from '../lib/discover.js'
 import { parseCodexMcp, parseJsonish } from '../lib/discovery-parsers.js'
 import { publicDiscovered } from '../lib/servers.js'
 
@@ -33,14 +33,14 @@ function fixture(t) {
     fs.writeFileSync(path, text)
     return path
   }
-  const scan = (services = {}, limits = {}) => {
+  const scan = (services = {}, limits = {}, options = {}) => {
     const warnings = []
     const ctx = { get: (name) => services[name] }
     const mutators = ['writeFileSync', 'appendFileSync', 'mkdirSync', 'rmSync', 'renameSync', 'unlinkSync', 'truncateSync']
     const mocks = mutators.map((name) => t.mock.method(fs, name, () => { throw new Error(`Unexpected discovery mutation: ${name}`) }))
     let entries
     try {
-      entries = discoverLocalMcp(ctx, { homeDir: home, appDataDir: roaming, warnings, limits })
+      entries = discoverLocalMcp(ctx, { homeDir: home, appDataDir: roaming, warnings, limits, ...options })
     } finally {
       const calls = mocks.map((mock) => mock.mock.callCount())
       for (const mock of mocks) mock.mock.restore()
@@ -185,6 +185,143 @@ test('Codex imports literal env and HTTP headers but does not resolve external r
   assert.ok(!visible.includes('FAKE_CODEX_ENV')); assert.ok(!visible.includes('FAKE_CODEX_HEADER')); assert.ok(!JSON.stringify(warnings).includes('UNRESOLVED_TOKEN'))
 })
 
+test('Codex imports explicit tool lists and keeps unsafe policies and authorization out of candidates', t => {
+  const f = fixture(t)
+  f.put('.codex/config.toml', `
+[mcp_servers.open]
+command = "node"
+[mcp_servers.empty]
+command = "node"
+enabled_tools = []
+disabled_tools = []
+[mcp_servers.limited]
+command = "node"
+enabled_tools = ["read", "write"]
+disabled_tools = ["write"]
+[mcp_servers.reauth]
+url = "https://fixture.test/?token=FAKE_QUERY_TOKEN"
+bearer_token_env_var = "FAKE_ENV_TOKEN"
+[mcp_servers.chatgpt]
+url = "https://fixture.test/mcp"
+auth = "chatgpt"
+[mcp_servers.helper]
+url = "https://fixture.test/mcp"
+http_headers_helper = { command = "FAKE_HEADER_HELPER" }
+[mcp_servers.policy]
+command = "node"
+default_tools_approval_mode = "prompt"
+[mcp_servers.invalid]
+command = "node"
+disabled_tools = [3]
+`)
+  const items = Object.fromEntries(f.scan({}, {}, { includeBlocked: true }).entries.map(item => [item.name, item]))
+  assert.equal(Object.hasOwn(items.open, 'enabledTools'), false)
+  assert.equal(Object.hasOwn(items.open, 'disabledTools'), false)
+  assert.deepEqual(items.empty.enabledTools, [])
+  assert.deepEqual(items.empty.disabledTools, [])
+  assert.deepEqual(items.limited.enabledTools, ['read', 'write'])
+  assert.deepEqual(items.limited.disabledTools, ['write'])
+  for (const name of ['reauth', 'chatgpt', 'helper', 'policy', 'invalid']) {
+    assert.equal(items[name].importBlock.code, ['reauth', 'chatgpt', 'helper'].includes(name) ? 'unsupported-auth' : 'unsupported-policy')
+    assert.equal(items[name].command, undefined); assert.equal(items[name].url, undefined)
+    assert.ok(!JSON.stringify(items[name]).includes('FAKE_'))
+  }
+})
+
+test('Codex selects the active installed copy and preserves plugin-scoped policy without opening history, apps or hooks', t => {
+  const f = fixture(t)
+  f.put('.codex/config.toml', `
+[plugins."files@market"]
+enabled = true
+[plugins."files@market".mcp_servers.fs]
+disabled_tools = ["delete"]
+[plugins.files.mcp_servers.fs]
+enabled_tools = ["list"]
+[plugins."off@market"]
+enabled = false
+`)
+  const putPackage = (id, version, definition, manifest = {}) => {
+    const root = '.codex/plugins/cache/market/' + id + '/' + version
+    f.put(root + '/.codex-plugin/plugin.json', JSON.stringify({ name: id, mcpServers: './.mcp.json', ...manifest }))
+    f.put(root + '/.mcp.json', json(definition))
+    return join(f.home, root)
+  }
+  const marker = id => f.put('.codex/plugins/cache/market/' + id + '/.codex-remote-plugin-install.json', JSON.stringify({ schema_version: 1, remote_plugin_id: 'fixture-' + id }))
+  putPackage('files', '1.9.0', { old: local() })
+  const active = putPackage('files', '1.10.0', { fs: local({ cwd: '.', args: ['${PLUGIN_ROOT}/run.js'], enabled_tools: ['list', 'delete'] }) }, { hooks: './hooks.json', apps: './.app.json' })
+  marker('remote')
+  putPackage('remote', 'local', { docs: remote() })
+  putPackage('remote', '2.2.0', { badHistory: local() })
+  marker('off'); putPackage('off', 'local', { off: local() })
+  putPackage('stale', 'local', { stale: local() })
+  const opens = countCalls(t, 'openSync')
+  const { entries, warnings } = f.scan()
+  assert.deepEqual(entries.map(item => item.name).sort(), ['docs', 'fs'])
+  const file = entries.find(item => item.name === 'fs'), docs = entries.find(item => item.name === 'docs')
+  assert.equal(file.pluginState, 'enabled'); assert.equal(file.pluginId, 'files@market'); assert.equal(file.pluginVersion, '1.10.0')
+  assert.equal(file.cwd, active); assert.equal(resolve(file.args[0]), join(active, 'run.js'))
+  assert.deepEqual(file.enabledTools, ['list']); assert.deepEqual(file.disabledTools, ['delete'])
+  assert.equal(docs.pluginState, 'installed'); assert.equal(docs.pluginVersion, 'local')
+  assert.ok(warnings.some(row => row.code === 'plugin-component'))
+  assert.ok(opens.every(([path]) => !/[\\/](?:1\.9\.0|2\.2\.0|off|stale)[\\/]|\.app\.json|hooks\.json/.test(path)))
+})
+
+test('portable Codex manifests use root mcp.json; authorization, unresolved plugin data and escaping paths are reported', t => {
+  const f = fixture(t)
+  const plugin = '.codex/plugins/cache/market/demo/local/'
+  f.put('.codex/config.toml', '[plugins."demo@market"]\nenabled=true\n[plugins."escape@market"]\nenabled=true\n')
+  f.put(plugin+'plugin.json', JSON.stringify({ name: 'demo', $schema: 'https://agent-plugins.org/schemas/1.0.0/plugin.schema.json' }))
+  f.put(plugin+'.codex-plugin/plugin.json', JSON.stringify({ name: 'demo', mcpServers: { unrelated: local() } }))
+  f.put(plugin+'mcp.json', json({ docs: remote(), secured: remote({ url: 'https://FAKE_ACCOUNT@example.test/FAKE_LINK?once=FAKE_TOKEN', extensions: { 'com.openai': { auth: { type: 'oauth' } } } }), data: local({ cwd: '${PLUGIN_DATA}' }) }))
+  f.put('.codex/plugins/cache/market/escape/local/.codex-plugin/plugin.json', JSON.stringify({ name: 'escape', mcpServers: '../shared.json' }))
+  const { entries, warnings } = f.scan({}, {}, { includeBlocked: true })
+  assert.deepEqual(entries.map(item => item.name).sort(), ['data', 'docs', 'secured'])
+  assert.equal(entries.find(item => item.name === 'data').importBlock.code, 'plugin-path')
+  const secured = entries.find(item => item.name === 'secured')
+  assert.equal(secured.importBlock.code, 'oauth-reauthorize')
+  assert.ok(secured.importBlock.message.includes('https://example.test')); assert.ok(!JSON.stringify(secured).includes('FAKE_'))
+  assert.ok(warnings.some(row => row.code === 'plugin-path'))
+})
+
+test('Gemini discovery imports the HTTP endpoint, honors transport precedence and skips SSE', (t) => {
+  const f = fixture(t)
+  const httpUrl = 'https://gemini.test/http'
+  f.put('.gemini/settings.json', json({
+    http: { httpUrl, headers: { Authorization: 'Bearer FAKE_GEMINI_HEADER' } },
+    mixed: { httpUrl, url: 'https://gemini.test/sse', command: 'unused' },
+    sseOnly: { url: 'https://gemini.test/sse' },
+    sse: { url: 'https://gemini.test/sse', command: 'unused' },
+    local: local(),
+  }))
+  const { entries, warnings } = f.scan()
+  assert.deepEqual(entries.map(entry => entry.name).sort(), ['http', 'local', 'mixed'])
+  for (const entry of entries.filter(entry => entry.name !== 'local')) {
+    assert.equal(entry.transport, 'streamable-http')
+    assert.equal(entry.url, httpUrl)
+    assert.equal(entry.command, '')
+  }
+  assert.equal(entries.find(entry => entry.name === 'http').headers.Authorization, 'Bearer FAKE_GEMINI_HEADER')
+  assert.deepEqual(warnings.map(warning => warning.code), ['unsupported-transport'])
+})
+
+test('Gemini discovery diagnoses host-dependent connections without importing unresolved credentials', (t) => {
+  const f = fixture(t)
+  const httpUrl = 'https://gemini.test/http'
+  f.put('.gemini/settings.json', json({
+    reference: { httpUrl, headers: { Authorization: 'Bearer $FAKE_GEMINI_TOKEN' } },
+    oauth: { httpUrl, oauth: { enabled: true, clientId: 'FAKE_OAUTH_ID' } },
+    adc: { httpUrl, authProviderType: 'google_credentials' },
+    stdio: local({ env: { VALUE: '${FAKE_VAR:-fallback}' } }),
+    windows: local({ env: { VALUE: '%FAKE_VAR%' } }),
+    literal: local({ args: ['cost=$5'] }),
+  }))
+  const { entries, warnings } = f.scan()
+  const expected = process.platform === 'win32' ? ['literal'] : ['literal', 'windows']
+  assert.deepEqual(entries.map(entry => entry.name).sort(), expected)
+  assert.deepEqual(warnings.map(warning => warning.code).sort(), ['oauth-reauthorize', 'unsupported-auth'])
+  assert.ok(!JSON.stringify(warnings).includes('FAKE_'))
+})
+
 test('unsupported transports, malformed inputs and environment placeholders are diagnosed safely', (t) => {
   const f = fixture(t)
   f.put('.cursor/mcp.json', json({ good: local(), sse: remote({ type: 'sse' }), ws: { type: 'websocket', url: 'wss://example.test' }, badEnv: local({ env: { TOKEN: { value: 'FAKE_BAD_ENV_SECRET' } } }), badArgs: local({ args: ['okay', 1] }), reference: remote({ headers: { Authorization: '${env:UNRESOLVED_TOKEN}' } }) }))
@@ -201,7 +338,9 @@ test('DSH discovery reads effective configuration and full Entry ids without eva
   const actual = { serverName: 'native', transport: 'streamable-http', url: 'https://actual.test/mcp', headers: {} }
   const entry = { id: 'include:native', options: { id: 'same-id', name: '@deepseek-ai/dsh-mcp-client', config: { ...actual, url: 'https://raw.test/mcp' } }, fiber: { state: 2, effectiveConfig: actual, resolveConfig() { throw new Error('Must not evaluate raw expressions') } } }
   Object.defineProperty(entry, 'disabled', { get() { throw new Error('Must not evaluate disabled') } })
-  const { entries, warnings } = f.scan({ configEditor: { configuration: () => [{ entry, inherited: { ...actual, headers: { Authorization: 'FAKE_OLD_SECRET' } }, override: { ...actual, headers: {} } }] }, loader: { *entries() { yield entry } } })
+  const official = { options: { name: '@deepseek-ai/dsh-mcp-manager', get config() { assert.fail('Reading the native fleet configuration is unnecessary') } } }
+  const editor = { entries: () => [entry, official], configuration() { assert.fail('Do not materialize inherited profile credentials') } }
+  const { entries, warnings } = f.scan({ configEditor: editor, loader: { *entries() { yield entry } } })
   assert.equal(entries.length, 1); assert.equal(entries[0].sourcePath, 'cordis:include:native'); assert.equal(entries[0].url, actual.url); assert.deepEqual(entries[0].headers, {}); assert.equal(entries[0].alreadyActive, true); assert.deepEqual(warnings, [])
 })
 
@@ -209,7 +348,7 @@ test('equivalent external connections never erase distinct DSH namespace ownersh
   const f = fixture(t)
   f.put('.cursor/mcp.json', json({ native: remote() }))
   const entries = ['include:one', 'include:two'].map(id => ({ id, options: { id: 'shared', name: '@deepseek-ai/dsh-mcp-client', config: { serverName: 'native', transport: 'streamable-http', url: 'https://example.test/mcp' } }, fiber: { state: 2, effectiveConfig: { serverName: 'native', transport: 'streamable-http', url: 'https://example.test/mcp' } } }))
-  const result = f.scan({ configEditor: { configuration: () => entries.map(entry => ({ entry })) } })
+  const result = f.scan({ configEditor: { entries: () => entries } })
   assert.equal(result.entries.length, 3)
   assert.deepEqual(result.entries.filter(entry => entry.source === 'DSH').map(entry => entry.sourcePath).sort(), ['cordis:include:one', 'cordis:include:two'])
 })
@@ -233,6 +372,18 @@ test('known and workspace paths are normalized and a physical configuration is r
   const reads = countCalls(t, 'readSync')
   const { entries } = f.scan({ workingDirectory: { defaultDirectory: f.home }, workspaceRegistry: { list: () => [{ path: join(f.home, '.') }, { path: f.home }, { path: f.home + '/' }] } })
   assert.equal(entries.length, 1); assert.equal(reads.length, 1)
+})
+
+test('a configuration shared by the user and workspace consumes its server budget once', (t) => {
+  const f = fixture(t)
+  f.put('.mcp.json', json({ shared: local() }))
+  f.put('other/.mcp.json', json({ other: local() }))
+  const { entries } = f.scan({
+    workingDirectory: { defaultDirectory: f.home },
+    workspaceRegistry: { list: () => [{ path: join(f.home, 'other') }] },
+  }, { maxServers: 2 })
+  assert.deepEqual(entries.map(entry => entry.name).sort(), ['other', 'shared'])
+  assert.equal(entries.find(entry => entry.name === 'shared').source, 'User')
 })
 
 test('file size, file count and total UTF-8 byte budgets prevent excess content reads', (t) => {
@@ -324,7 +475,7 @@ test('server, workspace and warning budgets stay global and optional service err
   const f = fixture(t)
   f.put('.cursor/mcp.json', json({ one: local(), two: local(), three: local() }))
   f.put('.claude.json', '{ malformed "FAKE_WARNING_SECRET"')
-  const services = { workingDirectory: { defaultDirectory: f.home }, workspaceRegistry: { list: () => [{ path: f.home }, { path: join(f.root, 'other') }] }, configEditor: { configuration() { throw new Error('FAKE_SERVICE_SECRET') } } }
+  const services = { workingDirectory: { defaultDirectory: f.home }, workspaceRegistry: { list: () => [{ path: f.home }, { path: join(f.root, 'other') }] }, configEditor: { entries() { throw new Error('FAKE_SERVICE_SECRET') } } }
   const { entries, warnings } = f.scan(services, { maxServers: 1, maxWorkspaceRoots: 1, maxWarnings: 2 })
   assert.equal(entries.length, 1); assert.equal(warnings.length, 2); assert.ok(!JSON.stringify(warnings).includes('FAKE_SERVICE_SECRET')); assert.ok(!JSON.stringify(warnings).includes('FAKE_WARNING_SECRET'))
   assert.ok(warnings.some(warning => warning.code === 'unavailable-service'))
@@ -335,12 +486,31 @@ test('DSH and Codex literal template strings do not lose existing namespaces or 
   const native = { serverName: 'native_literal', transport: 'stdio', command: 'node', args: ['${env:LITERAL_ARG}'], env: { PROMPT_TEMPLATE: '${input:USER_TEXT}' } }
   const entry = { id: 'include:literal', options: { name: '@deepseek-ai/dsh-mcp-client', config: native }, fiber: { state: 2, effectiveConfig: native } }
   f.put('.codex/config.toml', '[mcp_servers.codex_literal]\ncommand="node"\nargs=["${input:LITERAL_ARG}"]\nenv={PROMPT_TEMPLATE="${env:LITERAL_ENV}"}\nheaders={"X-Literal"="${env:HEADER_LITERAL}"}\n')
-  const { entries, warnings } = f.scan({ configEditor: { configuration: () => [{ entry }] } })
+  const { entries, warnings } = f.scan({ configEditor: { entries: () => [entry] } })
   assert.equal(entries.length, 2); assert.deepEqual(warnings, [])
   assert.equal(entries.find(value => value.source === 'DSH').env.PROMPT_TEMPLATE, '${input:USER_TEXT}')
   assert.equal(entries.find(value => value.source === 'DSH').alreadyActive, true)
   assert.deepEqual(entries.find(value => value.source === 'Codex').args, ['${input:LITERAL_ARG}'])
   assert.equal(entries.find(value => value.source === 'Codex').env.PROMPT_TEMPLATE, '${env:LITERAL_ENV}')
+})
+
+test('rc.5 native inventory reserves zero-tool, disabled and retained namespaces without reading credentials', () => {
+  const disabled = { name: 'off', configured: true, status: { state: 'disabled' } }
+  const pending = { name: 'zero_tools', configured: true }
+  Object.defineProperty(pending, 'status', { get() { assert.fail('Namespace lookups do not require runtime diagnostics') } })
+  const native = {
+    list: () => [disabled, pending, { name: 'retained', configured: false, status: { state: 'failed', reason: 'cleanup' } }],
+    get config() { assert.fail('Do not inspect native server configuration') },
+  }
+  const ctx = { get(name) { assert.equal(name, 'mcpManager'); return native } }
+  assert.deepEqual([...nativeNamespaceNames(ctx)].sort(), ['off', 'retained', 'zero_tools'])
+  assert.equal(nativeNamespaceNames({ get: () => undefined }).size, 0)
+})
+
+test('a failed native inventory cannot be mistaken for an empty fleet', () => {
+  for (const native of [{ list() { throw new Error('FAKE_HOST_SECRET') } }, { list: () => ({}) }, { list: () => [{}] }]) {
+    assert.throws(() => nativeNamespaceNames({ get: () => native }), { message: 'Host MCP namespace inventory is unavailable' })
+  }
 })
 
 test('each zero scan budget is exercised independently without hiding content or directory I/O', (t) => {
@@ -384,4 +554,39 @@ test('empty APPDATA falls back to Roaming without any real home filesystem I/O',
   } finally { if (previous === undefined) delete process.env.APPDATA; else process.env.APPDATA = previous }
   assert.ok(seen.some(path => /[\\/]AppData[\\/]Roaming[\\/]Code[\\/]User[\\/]mcp\.json$/.test(path)))
   assert.ok(protectedCalls.every(mock => mock.mock.callCount() === 0))
+})
+
+test('discovers Antigravity, OpenCode, GitHub Copilot, Pi and Zed configs while blocking variable expansions', (t) => {
+  const f = fixture(t)
+  f.put('.gemini/config/mcp_config.json', json({ agy_docs: remote() }))
+  f.put('.config/opencode/opencode.jsonc', `{
+    // OpenCode native schema
+    "mcp": {
+      "oc_local": { "type": "local", "command": ["npx", "-y", "@playwright/mcp"], "environment": { "PW_KEY": "secret" }, "enabled": true },
+      "oc_remote": { "type": "remote", "url": "https://mcp.exa.ai/mcp", "headers": { "Authorization": "Bearer secret" } },
+      "oc_env_ref": { "type": "local", "command": ["node"], "environment": { "KEY": "{env:SECRET_VAR}" } }
+    }
+  }`)
+  f.put('.copilot/mcp-config.json', json({ copilot_git: local() }))
+  f.put('.pi/agent/mcp.json', json({ pi_mem: local({ args: ['mem.js'] }) }))
+  f.put('.config/zed/settings.json', JSON.stringify({
+    context_servers: {
+      zed_pg: { command: { path: 'npx', args: ['-y', '@modelcontextprotocol/server-postgres'], env: { PGPASSWORD: 'pw' } } },
+      zed_ext: { source: 'extension', enabled: true },
+    },
+  }))
+  const { entries, warnings } = f.scan({}, {}, { includeBlocked: true })
+  const byName = new Map(entries.map(e => [e.name, e]))
+  assert.equal(byName.get('agy_docs')?.source, 'Antigravity')
+  assert.equal(byName.get('oc_local')?.command, 'npx')
+  assert.deepEqual(byName.get('oc_local')?.args, ['-y', '@playwright/mcp'])
+  assert.equal(byName.get('oc_local')?.env.PW_KEY, 'secret')
+  assert.equal(byName.get('oc_remote')?.transport, 'streamable-http')
+  assert.equal(byName.get('oc_env_ref')?.importBlock?.code, 'unsupported-auth')
+  assert.equal(byName.get('copilot_git')?.source, 'GitHub Copilot')
+  assert.equal(byName.get('pi_mem')?.source, 'Pi')
+  assert.equal(byName.get('zed_pg')?.command, 'npx')
+  assert.equal(byName.get('zed_ext')?.importBlock?.code, 'plugin-component')
+  assert.ok(warnings.some(w => w.code === 'unsupported-auth' && w.source === 'OpenCode'))
+  assert.ok(warnings.some(w => w.code === 'plugin-component' && w.source === 'Zed'))
 })

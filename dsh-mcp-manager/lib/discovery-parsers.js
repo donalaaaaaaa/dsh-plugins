@@ -327,7 +327,7 @@ class TomlCursor {
  * non-finite numbers, array-of-table MCP definitions and TOML 1.1 extensions are
  * intentionally unsupported: return null instead of inventing a partial server.
  */
-export function parseCodexMcp(text) {
+function parseCodexSection(text, section) {
   if (typeof text !== 'string') return null
   const sealed = new WeakSet()
   const cursor = new TomlCursor(text.replace(/^\uFEFF/, ''), sealed)
@@ -353,7 +353,7 @@ export function parseCodexMcp(text) {
         cursor.space()
         const next = cursor.text[cursor.i]
         if (next !== undefined && next !== '#' && next !== '\r' && next !== '\n') invalidToml()
-        if (table[0] === 'mcp_servers') {
+        if (table[0] === section) {
           const identity = JSON.stringify(table)
           if (arrayTable || declared.has(identity)) invalidToml()
           ensureTable(document, table, sealed)
@@ -366,16 +366,19 @@ export function parseCodexMcp(text) {
       cursor.i += 1
       const raw = cursor.rawValue()
       const path = [...table, ...keys]
-      if (path[0] !== 'mcp_servers') continue
+      if (path[0] !== section) continue
       const valueCursor = new TomlCursor(raw, sealed)
       const value = valueCursor.value()
       valueCursor.space(true)
       if (valueCursor.i !== raw.length) invalidToml()
       assignPath(document, path, value, sealed)
     }
-    if (!Object.hasOwn(document, 'mcp_servers')) return Object.create(null)
-    return isRecord(document.mcp_servers) ? document.mcp_servers : null
+    if (!Object.hasOwn(document, section)) return Object.create(null)
+    return isRecord(document[section]) ? document[section] : null
   } catch {
     return null
   }
 }
+
+export const parseCodexMcp = text => parseCodexSection(text, 'mcp_servers')
+export const parseCodexPlugins = text => parseCodexSection(text, 'plugins')

@@ -101,6 +101,16 @@ function validateRecord(value, field) {
   return { value: Object.fromEntries(entries) }
 }
 
+function policyFields(server) {
+  return {
+    activationMode: server.activationMode ?? 'always',
+    authMode: server.authMode ?? 'manual',
+    oauthClientId: server.oauthClientId ?? '',
+    ...(server.enabledTools === undefined ? {} : { enabledTools: [...new Set(server.enabledTools)] }),
+    disabledTools: [...new Set(server.disabledTools ?? [])],
+  }
+}
+
 /** Validate a managed server without coercing input or changing its namespace. */
 export function validateServer(raw, usedNames = new Set()) {
   if (!isRecord(raw)) return failure('invalid_server', 'server', 'MCP server configuration must be an object')
@@ -120,7 +130,22 @@ export function validateServer(raw, usedNames = new Set()) {
   if (raw.enabled !== undefined && typeof raw.enabled !== 'boolean') {
     return failure('invalid_enabled', 'enabled', 'enabled must be a boolean')
   }
-  for (const field of ['url', 'command', 'cwd', 'source', 'sourcePath', 'label', 'name', 'id']) {
+  if (raw.activationMode !== undefined && !['always', 'on_demand'].includes(raw.activationMode)) {
+    return failure('invalid_activation_mode', 'activationMode', 'activationMode must be always or on_demand')
+  }
+  if (raw.authMode !== undefined && !['manual', 'oauth'].includes(raw.authMode)) {
+    return failure('invalid_auth_mode', 'authMode', 'Unknown MCP authentication mode')
+  }
+  if (raw.oauthClientId !== undefined && (typeof raw.oauthClientId !== 'string' || CONTROL_CHARACTERS.test(raw.oauthClientId) || raw.oauthClientId.length > 2048)) {
+    return failure('invalid_oauth_client', 'oauthClientId', 'Enter a valid public OAuth client ID')
+  }
+  for (const field of ['enabledTools', 'disabledTools']) {
+    if (raw[field] === undefined) continue
+    if (!Array.isArray(raw[field]) || Array.from(raw[field]).some(item => typeof item !== 'string' || !item.trim() || CONTROL_CHARACTERS.test(item))) {
+      return failure('invalid_tool_policy', field, field + ' must be an array of non-empty MCP tool names')
+    }
+  }
+  for (const field of ['url', 'command', 'cwd', 'source', 'sourcePath', 'label', 'name', 'id', 'pluginId', 'pluginVersion', 'sourceServerName']) {
     if (raw[field] !== undefined && (typeof raw[field] !== 'string' || CONTROL_CHARACTERS.test(raw[field]))) {
       return failure(`invalid_${['url', 'command', 'cwd'].includes(field) ? field : 'field'}`, field, `${field} must be a string without control characters`)
     }
@@ -146,12 +171,24 @@ export function validateServer(raw, usedNames = new Set()) {
   if (env.error) return env
   const headers = validateRecord(raw.headers, 'headers')
   if (headers.error) return headers
+  if (raw.authMode === 'oauth') {
+    if (transport !== 'streamable-http') return failure('invalid_auth_mode', 'authMode', 'OAuth requires Streamable HTTP')
+    const endpoint = new URL(url)
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(endpoint.hostname)
+    if (endpoint.username || endpoint.password || endpoint.hash || (endpoint.protocol !== 'https:' && !loopback)) {
+      return failure('invalid_url', 'url', 'OAuth requires an HTTPS endpoint or a loopback HTTP endpoint without user info or a fragment')
+    }
+    if (Object.keys(headers.value).some(key => key.toLowerCase() === 'authorization')) {
+      return failure('oauth_header_conflict', 'headers', 'Remove the saved Authorization header before using OAuth')
+    }
+  }
   return {
     value: {
       id: raw.id || newId(),
       serverName,
       kind,
       enabled: raw.enabled !== false,
+      ...policyFields(raw),
       transport,
       url,
       command,
@@ -161,6 +198,8 @@ export function validateServer(raw, usedNames = new Set()) {
       cwd: raw.cwd || '',
       source: raw.source || '',
       sourcePath: raw.sourcePath || '',
+      ...(raw.source === 'Codex plugin' && raw.pluginId && raw.pluginVersion && raw.sourceServerName
+        ? { pluginId: raw.pluginId, pluginVersion: raw.pluginVersion, sourceServerName: raw.sourceServerName } : {}),
       label: raw.label || raw.name || serverName,
     },
   }
@@ -195,6 +234,7 @@ export function normalizeDiscovered(source, sourcePath, name, raw) {
     headers: server.headers,
     cwd: server.cwd,
     disabled: raw.disabled === true || raw.enabled === false,
+    ...policyFields(server),
   }
 }
 
@@ -205,15 +245,9 @@ export function normalizeStored(raw, usedNames = new Set()) {
   return checked.value
 }
 
-export function toMcpConfig(server) {
-  const shared = {
-    serverName: server.serverName,
-    // The host otherwise swallows initial connection failure and activates the fiber.
-    failOnStartupError: true,
-  }
+function transportConfig(server) {
   if (server.transport === 'stdio') {
     return {
-      ...shared,
       transport: 'stdio',
       command: server.command,
       args: server.args || [],
@@ -222,28 +256,50 @@ export function toMcpConfig(server) {
     }
   }
   return {
-    ...shared,
     transport: 'streamable-http',
     url: server.url,
     headers: server.headers || {},
   }
 }
 
-function sortedRecord(record) {
-  return Object.fromEntries(Object.entries(record || {}).sort(([a], [b]) => a.localeCompare(b)))
+export function toMcpConfig(server) {
+  return {
+    serverName: server.serverName,
+    // The host otherwise swallows initial connection failure and activates the fiber.
+    failOnStartupError: true,
+    ...transportConfig(server),
+  }
+}
+
+function sortedRecord(entries) {
+  // Connection signatures must be stable across host locale settings.
+  return Object.fromEntries(entries.sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+}
+
+function canonicalConnection(server) {
+  const config = transportConfig(server)
+  if (config.transport === 'stdio') {
+    config.env = sortedRecord(Object.entries(config.env))
+  } else {
+    config.headers = sortedRecord(Object.entries(config.headers).map(([key, value]) => [key.toLowerCase(), value]))
+  }
+  const policy = policyFields(server)
+  delete policy.activationMode
+  policy.enabledTools?.sort()
+  policy.disabledTools.sort()
+  return { ...config, ...policy }
+}
+
+export function connectionIdentity(server) {
+  return JSON.stringify(canonicalConnection(server))
 }
 
 export function signatureOf(server) {
   return JSON.stringify({
     serverName: server.serverName,
-    transport: server.transport,
-    url: server.url,
-    command: server.command,
-    args: server.args,
-    env: sortedRecord(server.env),
-    headers: sortedRecord(server.headers),
-    cwd: server.cwd,
     enabled: server.enabled,
+    activationMode: server.activationMode ?? 'always',
+    ...canonicalConnection(server),
   })
 }
 
@@ -297,14 +353,18 @@ function redactText(value) {
   return text
 }
 
-function credentialValues(server, allRecords = false) {
-  const values = []
+function createRedactor(server, includeErrorValues = false) {
+  // Error messages may echo any header or env value. Public fields mask only
+  // explicit credentials, so ordinary values remain readable in commands.
+  const values = new Map()
+  const add = (value, credential = true) => values.set(value, credential || values.get(value) === true)
   for (const record of [server?.env, server?.headers]) {
     for (const [key, value] of Object.entries(record || {})) {
-      if ((!allRecords && !secretKey(key)) || typeof value !== 'string' || value === '') continue
-      values.push(value)
+      const credential = secretKey(key)
+      if ((!includeErrorValues && !credential) || typeof value !== 'string' || value === '') continue
+      add(value, credential)
       // Authorization errors sometimes echo only the bearer value.
-      if (/^(?:Bearer|Basic)\s+\S+$/i.test(value)) values.push(value.replace(/^\S+\s+/, ''))
+      if (/^(?:Bearer|Basic)\s+\S+$/i.test(value)) add(value.replace(/^\S+\s+/, ''), credential)
     }
   }
   const args = server?.args || []
@@ -312,7 +372,7 @@ function credentialValues(server, allRecords = false) {
     const flag = args[i].match(/^--?([A-Za-z][A-Za-z0-9_-]*)(?:=(.*))?$/s)
     if (flag && secretKey(flag[1])) {
       const value = flag[2] ?? args[i + 1]
-      if (value) values.push(value)
+      if (value) add(value)
     }
   }
   for (const field of [server?.url, server?.command, ...args]) {
@@ -320,32 +380,37 @@ function credentialValues(server, allRecords = false) {
     for (const match of field.matchAll(/\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s"'<>]+/g)) {
       try {
         const url = new URL(match[0])
-        if (url.username) values.push(decodeURIComponent(url.username))
-        if (url.password) values.push(decodeURIComponent(url.password))
-        for (const [key, value] of url.searchParams) if (secretKey(key) && value) values.push(value)
+        if (url.username) add(decodeURIComponent(url.username))
+        if (url.password) add(decodeURIComponent(url.password))
+        for (const [key, value] of url.searchParams) if (secretKey(key) && value) add(value)
+        if (url.hash.includes('=')) {
+          for (const [key, value] of new URLSearchParams(url.hash.slice(1))) if (secretKey(key) && value) add(value)
+        }
       } catch { /* malformed URLs are handled by validation */ }
     }
   }
-  return [...new Set(values)].sort((a, b) => b.length - a.length)
-}
-
-function redactKnown(value, server, allRecords = false) {
-  let text = redactText(value)
-  if (typeof text !== 'string') return text
-  for (const secret of credentialValues(server, allRecords)) {
+  const rules = []
+  for (const [secret, credential] of [...values].sort(([a], [b]) => b.length - a.length)) {
     // Match complete credential values; a short value must not redact substrings
     // in unrelated package names, hostnames, or normal positional arguments.
-    for (const value of new Set([secret, encodeURIComponent(secret)])) {
+    for (const value of new Set([secret, encodeURIComponent(secret.toWellFormed())])) {
       const escaped = value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       const before = /^[A-Za-z0-9_]/.test(value) ? '(?<![A-Za-z0-9_])' : ''
       const after = /[A-Za-z0-9_]$/.test(value) ? '(?![A-Za-z0-9_])' : ''
-      text = text.replace(new RegExp(`${before}${escaped}${after}`, 'g'), () => REDACTED)
+      rules.push({ pattern: new RegExp(`${before}${escaped}${after}`, 'g'), credential })
     }
   }
-  return text
+  return (value, isError = false) => {
+    let text = redactText(value)
+    if (!text || typeof text !== 'string') return text
+    for (const { pattern, credential } of rules) {
+      if (isError || credential) text = text.replace(pattern, REDACTED)
+    }
+    return text
+  }
 }
 
-export function redactError(error, servers = []) {
+function errorMessage(error) {
   let current = error
   const parts = []
   const seen = new Set()
@@ -354,23 +419,38 @@ export function redactError(error, servers = []) {
     parts.push(typeof current.message === 'string' ? current.message : String(current))
     current = current.cause
   }
-  let text = parts.join(': ') || String(error || '')
-  text = redactText(text)
-  for (const server of Array.isArray(servers) ? servers : [servers]) text = redactKnown(text, server, true)
+  return parts.join(': ') || String(error || '')
+}
+
+export function redactError(error, servers = []) {
+  let text = redactText(errorMessage(error))
+  if (!text) return ''
+  for (const server of Array.isArray(servers) ? servers : [servers]) text = createRedactor(server, true)(text, true)
   return text.slice(0, 4096)
 }
 
-function publicConnection(server) {
+// Public names can themselves repeat credentials (including a custom header
+// value). They must remain callable identifiers, so omit instead of rewriting.
+export function publicToolFilter(server) {
+  const redact = createRedactor(server, true)
+  const prefix = 'mcp__' + server.serverName + '__'
+  return name => {
+    const raw = name.slice(prefix.length)
+    return redact(raw, true) === raw
+  }
+}
+
+function publicConnection(server, redact) {
   const args = (server.args || []).map((arg, i, all) => {
     const previous = i > 0 ? all[i - 1].match(/^--?([A-Za-z][A-Za-z0-9_-]*)$/) : null
     if (previous && secretKey(previous[1]) && !/^--?[A-Za-z]/.test(arg)) return REDACTED
-    return redactKnown(arg, server)
+    return redact(arg)
   })
   const values = {
-    url: redactKnown(server.url || '', server),
-    command: redactKnown(server.command || '', server),
+    url: redact(server.url || ''),
+    command: redact(server.command || ''),
     args,
-    cwd: redactKnown(server.cwd || '', server),
+    cwd: redact(server.cwd || ''),
   }
   const redactedFields = Object.keys(values).filter((field) => field === 'args'
     ? JSON.stringify(values.args) !== JSON.stringify(server.args || [])
@@ -378,9 +458,25 @@ function publicConnection(server) {
   return { ...values, redactedFields }
 }
 
+function publicPolicy(server, redact, redactedFields) {
+  const fields = policyFields(server)
+  const clientId = redact(fields.oauthClientId)
+  if (clientId !== fields.oauthClientId) { fields.oauthClientId = clientId; redactedFields.push('oauthClientId') }
+  for (const key of ['enabledTools', 'disabledTools']) {
+    if (fields[key] === undefined) continue
+    const names = fields[key]
+    fields[key] = names.map(name => redact(name, true))
+    if (fields[key].some((name, index) => name !== names[index])) redactedFields.push(key)
+  }
+  return fields
+}
+
 export function publicServer(server, extra = {}) {
-  const connection = publicConnection(server)
-  const label = redactKnown(server.label, server)
+  const error = extra.error === undefined ? undefined : errorMessage(extra.error)
+  const redact = createRedactor(server, Boolean(error || server.enabledTools?.length || server.disabledTools?.length))
+  const connection = publicConnection(server, redact)
+  const policy = publicPolicy(server, redact, connection.redactedFields)
+  const label = redact(server.label)
   if (label !== server.label) connection.redactedFields.push('label')
   return {
     id: server.id,
@@ -388,27 +484,38 @@ export function publicServer(server, extra = {}) {
     kind: server.kind,
     enabled: server.enabled,
     transport: server.transport,
+    ...policy,
     ...connection,
-    source: redactKnown(server.source, server),
-    sourcePath: redactKnown(server.sourcePath, server),
+    source: redact(server.source),
+    sourcePath: redact(server.sourcePath),
+    ...(server.pluginId ? { pluginId: redact(server.pluginId), pluginVersion: redact(server.pluginVersion), sourceServerName: redact(server.sourceServerName) } : {}),
     label,
     envKeys: Object.keys(server.env || {}),
     headerKeys: Object.keys(server.headers || {}),
     ...(extra.status !== undefined ? { status: extra.status } : {}),
     ...(extra.tools !== undefined ? { tools: [...extra.tools] } : {}),
-    ...(extra.error !== undefined ? { error: redactError(extra.error, server) } : {}),
+    ...(error !== undefined ? { error: redact(error, true).slice(0, 4096) } : {}),
   }
 }
 
 export function publicDiscovered(entry, imported) {
+  const redact = createRedactor(entry, Boolean(entry.enabledTools?.length || entry.disabledTools?.length))
+  const connection = publicConnection(entry, redact)
+  const policy = publicPolicy(entry, redact, connection.redactedFields)
+  if (entry.disabledTools === undefined) delete policy.disabledTools
   return {
     key: entry.key,
     name: entry.name,
-    source: redactKnown(entry.source, entry),
-    sourcePath: redactKnown(entry.sourcePath, entry),
+    source: redact(entry.source),
+    sourcePath: redact(entry.sourcePath),
     transport: entry.transport,
-    ...publicConnection(entry),
+    ...connection,
     disabled: entry.disabled === true,
+    ...policy,
+    ...(entry.pluginId !== undefined ? { pluginId: redact(entry.pluginId) } : {}),
+    ...(entry.pluginVersion !== undefined ? { pluginVersion: redact(entry.pluginVersion) } : {}),
+    ...(entry.pluginState !== undefined ? { pluginState: entry.pluginState } : {}),
+    ...(entry.importBlock ? { importBlock: { code: entry.importBlock.code, message: redact(entry.importBlock.message) } } : {}),
     envKeys: Object.keys(entry.env || {}),
     headerKeys: Object.keys(entry.headers || {}),
     imported,

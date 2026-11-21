@@ -1,9 +1,9 @@
 {
   "name": "@local/dsh-mcp-manager",
-  "version": "1.3.0",
+  "version": "2.2.0",
   "private": true,
   "type": "module",
-  "description": "Left-sidebar MCP manager with safe remote/local configuration editing and discovery of existing MCP configs.",
+  "description": "Left-sidebar manager for Streamable HTTP and stdio MCP server configurations, with safe editing and local config discovery.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -14,10 +14,11 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "test": "node --test",
-    "check": "node scripts/build.mjs && node --test"
+    "check": "node scripts/build.mjs && node --test",
+    "check:host-layout": "node scripts/check-host-layout.mjs"
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=24.9.0"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "~3.19.0"
@@ -28,15 +29,13 @@
   "files": [
     "index.js",
     "client.js",
-    "lib/http.js",
-    "lib/discover.js",
-    "lib/discovery-parsers.js",
-    "lib/servers.js",
+    "lib/*.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
+    "DESIGN.md",
     "README.md",
-    "scripts/build.mjs",
+    "scripts/*.mjs",
     "test/*.test.js"
   ],
   "dsh": {

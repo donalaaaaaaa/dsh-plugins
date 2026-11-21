@@ -2,7 +2,8 @@ import fs from 'node:fs'
 import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { parseCodexMcp, parseJsonish } from './discovery-parsers.js'
+import { parseCodexMcp, parseCodexPlugins, parseJsonish } from './discovery-parsers.js'
+import { discoverCodexPlugins } from './codex-plugins.js'
 import { normalizeDiscovered } from './servers.js'
 
 // One budget for the whole scan, not a fresh allowance for every marketplace.
@@ -26,6 +27,10 @@ const WARNING_MESSAGES = Object.freeze({
   'invalid-server': 'Invalid MCP server configuration; this definition was skipped.',
   'unsupported-transport': 'Unsupported MCP transport; only stdio and Streamable HTTP can be imported.',
   'unsupported-auth': 'Credential or environment references require manual migration; this definition was skipped.',
+  'oauth-reauthorize': 'Add the provider’s MCP URL as an OAuth connection in DSH and authorize this profile. The original account grant cannot be imported.',
+  'unsupported-policy': 'This host cannot enforce the source tool, approval or execution policy. Configure equivalent controls before adding this server manually.',
+  'plugin-path': 'The plugin file or runtime path cannot be resolved inside this installation. Supply a standalone MCP configuration.',
+  'plugin-component': 'This plugin component runs inside Codex. Supply a standalone stdio or Streamable HTTP MCP configuration to use it in DSH.',
   'unreadable-file': 'A configuration file or directory could not be read.',
   'changed-file': 'A configuration file changed during the scan; scan again to read it.',
   'not-regular-file': 'A configuration path is not a regular file; it was skipped.',
@@ -58,9 +63,10 @@ function warningReporter(warnings, limit) {
 }
 
 class DiscoveryScanner {
-  constructor(limits, warn) {
+  constructor(limits, warn, includeBlocked) {
     this.limits = limits
     this.warn = warn
+    this.includeBlocked = includeBlocked
     this.files = 0
     this.pluginFiles = 0
     this.bytes = 0
@@ -68,7 +74,23 @@ class DiscoveryScanner {
     this.directoryEntries = 0
     this.serverEntries = 0
     this.fileCache = new Map()
+    this.processedJsonPaths = new Set()
     this.visitedDirectories = new Set()
+  }
+
+  rejected(source, path, name, code, oauthUrl) {
+    this.warn(source, path, code)
+    if (!this.includeBlocked || typeof name !== 'string' || !name || /[\u0000-\u001f\u007f]/.test(name)) return null
+    let message = WARNING_MESSAGES[code]
+    if (code === 'oauth-reauthorize' && typeof oauthUrl === 'string') {
+      try {
+        const endpoint = new URL(oauthUrl)
+        // Keep only the provider origin. Paths, userinfo and query parameters
+        // can carry account-specific credentials, including unnamed values.
+        if (['http:', 'https:'].includes(endpoint.protocol)) message += ` Provider: ${endpoint.origin}`
+      } catch { /* A malformed URL must not be echoed in the preview. */ }
+    }
+    return { key: `${source}:${path}:${name}`, source, sourcePath: path, name, importBlock: { code, message } }
   }
 
   read(path, source, plugin = false) {
@@ -153,43 +175,125 @@ class DiscoveryScanner {
       return null
     }
     this.serverEntries += 1
+    const gemini = source === 'Gemini CLI'
+    if (source === 'OpenCode' && isRecord(raw)) {
+      const checkOpenCodeRefs = [raw.url, ...(Array.isArray(raw.command) ? raw.command : [raw.command]),
+        ...Object.values(isRecord(raw.headers) ? raw.headers : {}),
+        ...Object.values(isRecord(raw.environment) ? raw.environment : {}),
+        ...Object.values(isRecord(raw.env) ? raw.env : {})]
+      if (checkOpenCodeRefs.some(val => typeof val === 'string' && /\{(?:env|file):[^}]+\}/.test(val))) {
+        return this.rejected(source, path, name, 'unsupported-auth')
+      }
+      if (raw.oauth && raw.oauth !== false) {
+        return this.rejected(source, path, name, 'oauth-reauthorize', raw.url)
+      }
+      if (Array.isArray(raw.command)) {
+        if (!raw.command.length || raw.command.some(part => typeof part !== 'string')) {
+          return this.rejected(source, path, name, 'invalid-server')
+        }
+        raw = {
+          transport: 'stdio', command: raw.command[0], args: raw.command.slice(1),
+          cwd: raw.cwd, env: raw.env ?? raw.environment, enabled: raw.enabled, disabled: raw.disabled,
+        }
+      } else if (raw.type === 'remote' || (typeof raw.url === 'string' && raw.command === undefined)) {
+        raw = {
+          transport: 'streamable-http', url: raw.url, headers: raw.headers,
+          enabled: raw.enabled, disabled: raw.disabled,
+        }
+      } else if (raw.environment !== undefined && raw.env === undefined) {
+        raw = { ...raw, env: raw.environment }
+      }
+    }
+    if (source === 'Zed' && isRecord(raw)) {
+      if (raw.source === 'extension' && raw.command === undefined && raw.url === undefined) {
+        return this.rejected(source, path, name, 'plugin-component')
+      }
+      if (isRecord(raw.command) && typeof raw.command.path === 'string') {
+        raw = {
+          transport: 'stdio', command: raw.command.path, args: raw.command.args,
+          env: raw.command.env ?? raw.env, cwd: raw.cwd, enabled: raw.enabled, disabled: raw.disabled,
+        }
+      }
+    }
+    if (gemini && isRecord(raw)) {
+      if (raw.includeTools !== undefined || raw.excludeTools !== undefined) {
+        return this.rejected(source, path, name, 'unsupported-policy')
+      }
+      // Gemini selects httpUrl before url (SSE), then command (stdio).
+      if (raw.httpUrl !== undefined) {
+        if (raw.authProviderType && raw.authProviderType !== 'dynamic_discovery') {
+          return this.rejected(source, path, name, 'unsupported-auth')
+        }
+        if (raw.authProviderType === 'dynamic_discovery' || (raw.oauth && raw.oauth.enabled !== false)) {
+          return this.rejected(source, path, name, 'oauth-reauthorize', raw.httpUrl)
+        }
+        raw = {
+          url: raw.httpUrl, headers: raw.headers, transport: raw.transport, type: raw.type,
+          enabled: raw.enabled, disabled: raw.disabled,
+        }
+      } else if (raw.url !== undefined) {
+        return this.rejected(source, path, name, 'unsupported-transport')
+      }
+    }
     const variableAwareSource = source === 'Cursor' || source === 'VS Code' || source === 'VS Code Insiders'
       || (source === 'Workspace' && /(?:^|[\\/])\.(?:cursor|vscode)[\\/]mcp\.json$/i.test(path))
-    if (variableAwareSource && isRecord(raw)) {
+    if ((variableAwareSource || gemini) && isRecord(raw)) {
+      const variablePattern = gemini
+        ? /\$(?:[A-Za-z_]\w*|\{[A-Za-z_]\w*(?::-[^}]*)?\})/
+        : /\$\{(?:env|input):[^}]+\}/i
+      const environment = Object.values(isRecord(raw.env) ? raw.env : {})
       const connectionValues = [raw.url, raw.command, raw.cwd, raw.workingDirectory,
         ...(Array.isArray(raw.args) ? raw.args : []),
         ...Object.values(isRecord(raw.headers) ? raw.headers : {}),
-        ...Object.values(isRecord(raw.env) ? raw.env : {})]
-      if (connectionValues.some((value) => typeof value === 'string' && /\$\{(?:env|input):[^}]+\}/i.test(value))) {
-        this.warn(source, path, 'unsupported-auth')
-        return null
+        ...environment]
+      const windowsEnvReference = gemini && process.platform === 'win32'
+        && environment.some((value) => typeof value === 'string' && /%[A-Za-z_]\w*%/.test(value))
+      if (windowsEnvReference || connectionValues.some((value) => typeof value === 'string' && variablePattern.test(value))) {
+        return this.rejected(source, path, name, 'unsupported-auth')
       }
     }
-    if (source === 'Codex' && isRecord(raw)) {
+    if ((source === 'Codex' || source === 'Codex plugin') && isRecord(raw)) {
       // These settings cannot be transferred by copying a literal value. Never
       // resolve secrets from process.env or silently discard required auth.
       const hasReference = (value) => Array.isArray(value) ? value.length > 0 : isRecord(value) ? Object.keys(value).length > 0 : typeof value === 'string' ? value.trim() !== '' : value !== undefined && value !== null
-      const referenced = ['bearer_token', 'bearer_token_env_var', 'env_http_headers', 'env_vars']
-        .some((key) => Object.hasOwn(raw, key) && hasReference(raw[key]))
-      if (referenced) {
-        this.warn(source, path, 'unsupported-auth')
-        return null
+      const auth = raw.extensions?.['com.openai']?.auth
+      if (raw.auth === 'oauth' || ['oauth', 'mixed'].includes(auth?.type) || ['oauth', 'scopes', 'oauth_resource'].some(key => hasReference(raw[key]))) {
+        return this.rejected(source, path, name, 'oauth-reauthorize', raw.url)
       }
-      raw = { ...raw, headers: raw.http_headers ?? raw.headers }
+      const referenced = ['auth', 'bearer_token', 'bearer_token_env_var', 'env_http_headers', 'http_headers_helper', 'env_vars', 'environment_id']
+        .some((key) => Object.hasOwn(raw, key) && hasReference(raw[key]))
+      if (referenced || (auth !== undefined && auth?.type !== 'none')) return this.rejected(source, path, name, 'unsupported-auth')
+      for (const key of ['enabled_tools', 'disabled_tools']) {
+        if (Object.hasOwn(raw, key) && (!Array.isArray(raw[key]) || raw[key].some(tool => typeof tool !== 'string' || !tool.trim()))) {
+          return this.rejected(source, path, name, 'unsupported-policy')
+        }
+      }
+      if (['default_tools_approval_mode', 'tools', 'omit_tools_from', 'startup_readiness', 'startup_timeout_sec', 'startup_timeout_ms',
+        'tool_timeout_sec', 'supports_parallel_tool_calls', 'tool_input_schema_max_bytes'].some(key => hasReference(raw[key])) || raw.required === true) {
+        return this.rejected(source, path, name, 'unsupported-policy')
+      }
+      raw = { ...raw, headers: raw.http_headers ?? raw.headers,
+        ...(Object.hasOwn(raw, 'enabled_tools') && { enabledTools: raw.enabled_tools }),
+        ...(Object.hasOwn(raw, 'disabled_tools') && { disabledTools: raw.disabled_tools }) }
     }
     const entry = normalizeDiscovered(source, path, name, raw)
     if (!entry) {
       const declared = [raw?.type, raw?.transport].filter((value) => typeof value === 'string' && value.trim() !== '')
       const supported = ['stdio', 'local', 'streamable-http', 'http', 'remote']
       const unsupported = declared.some((value) => !supported.includes(value.toLowerCase().trim()))
-      this.warn(source, path, unsupported ? 'unsupported-transport' : 'invalid-server')
+      return this.rejected(source, path, name, unsupported ? 'unsupported-transport' : 'invalid-server')
     }
+    if ((source === 'Codex' || source === 'Codex plugin') && raw.disabledTools === undefined) delete entry.disabledTools
     return entry
   }
 
   json(source, path, plugin = false) {
     const text = this.read(path, source, plugin)
     if (text === null) return []
+    // Known source paths take precedence over later workspace/marketplace visits.
+    const identity = pathIdentity(path)
+    if (this.processedJsonPaths.has(identity)) return []
+    this.processedJsonPaths.add(identity)
     const data = parseJsonish(text)
     if (!isRecord(data)) {
       this.warn(source, path, 'json-parse')
@@ -197,6 +301,12 @@ class DiscoveryScanner {
     }
     const found = []
     const buckets = [data.mcpServers, data.servers, data.mcp?.servers, data.mcp?.mcpServers, data.settings?.mcpServers]
+    if (source === 'OpenCode' && isRecord(data.mcp) && data.mcp.servers === undefined && data.mcp.mcpServers === undefined) {
+      buckets.push(data.mcp)
+    }
+    if (source === 'Zed' && data.context_servers !== undefined) {
+      buckets.push(data.context_servers)
+    }
     for (const bucket of buckets) {
       if (bucket === undefined) continue
       if (!isRecord(bucket)) {
@@ -213,6 +323,38 @@ class DiscoveryScanner {
       }
     }
     return found
+  }
+
+  // Inspect only directory names when selecting an installed Codex version.
+  // A partial directory listing must never select an older installation.
+  directoriesAt(root, source) {
+    let handle
+    try {
+      if (!fs.lstatSync(root).isDirectory()) return []
+      if (this.directories >= this.limits.maxDirectories || this.directoryEntries >= this.limits.maxDirectoryEntries
+          || this.pluginFiles >= this.limits.maxPluginFiles || this.files >= this.limits.maxFiles
+          || this.serverEntries >= this.limits.maxServers || this.bytes >= this.limits.maxTotalBytes) {
+        this.warn(source, root, 'scan-limit')
+        return []
+      }
+      handle = fs.opendirSync(root)
+      this.directories += 1
+      const names = []
+      while (this.directoryEntries < this.limits.maxDirectoryEntries) {
+        const entry = handle.readSync()
+        if (!entry) return names
+        this.directoryEntries += 1
+        if (entry.isDirectory() && !entry.isSymbolicLink()) names.push(entry.name)
+      }
+      this.warn(source, root, 'scan-limit')
+    } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ENOTDIR') this.warn(source, root, 'unreadable-file')
+    } finally {
+      if (handle) {
+        try { handle.closeSync() } catch { this.warn(source, root, 'unreadable-file') }
+      }
+    }
+    return []
   }
 
   walk(root, source) {
@@ -279,6 +421,22 @@ function optionalService(ctx, name, warn) {
   }
 }
 
+// rc.5 returns names for configured servers, plugin registrations and retained
+// cleanup records. All three own their namespace even with no registered tools.
+export function nativeNamespaceNames(ctx) {
+  try {
+    const manager = ctx.get?.('mcpManager')
+    if (manager == null) return new Set()
+    const rows = manager.list()
+    if (!Array.isArray(rows) || rows.some(row => typeof row?.name !== 'string' || !row.name)) throw new TypeError()
+    return new Set(rows.map(row => row.name))
+  } catch {
+    // A failed inventory is different from an absent optional service. Hide
+    // host diagnostics, which may contain connection or credential details.
+    throw new Error('Host MCP namespace inventory is unavailable')
+  }
+}
+
 function workspaceRoots(ctx, scanner) {
   const roots = new Map()
   const add = (path) => {
@@ -313,7 +471,7 @@ function workspaceRoots(ctx, scanner) {
 function discoverDsh(ctx, scanner) {
   const found = []
   const seen = new Set()
-  const add = (loaderEntry, row) => {
+  const add = (loaderEntry) => {
     if (!loaderEntry || seen.has(loaderEntry)) return
     seen.add(loaderEntry)
     const options = loaderEntry.options || loaderEntry
@@ -323,7 +481,7 @@ function discoverDsh(ctx, scanner) {
     // resolveConfig: doing so could evaluate raw expressions during a scan.
     const config = (fiber?.state === 1 || fiber?.state === 2) && isRecord(fiber.effectiveConfig)
       ? fiber.effectiveConfig
-      : (options.config ?? (isRecord(row?.override) && Object.keys(row.override).length > 0 ? row.override : row?.inherited))
+      : options.config
     const path = `cordis:${loaderEntry.id || options.id || config?.serverName || 'mcp-client'}`
     if (!isRecord(config) || typeof config.serverName !== 'string' || config.serverName === '') {
       scanner.warn('DSH', path, 'invalid-server')
@@ -336,34 +494,22 @@ function discoverDsh(ctx, scanner) {
       found.push(entry)
     }
   }
-  try {
-    const rows = optionalService(ctx, 'configEditor', scanner.warn)?.configuration?.()
-    if (Array.isArray(rows)) {
-      for (const row of rows) {
-        if (scanner.serverEntries >= scanner.limits.maxServers) {
-          scanner.warn('DSH', 'configEditor', 'scan-limit')
-          break
-        }
-        add(row?.entry, row)
-      }
-    }
-  } catch {
-    scanner.warn('DSH', 'configEditor', 'unavailable-service')
-  }
-  try {
-    // The Loader also includes entries outside the profile-owned editor rows.
-    const entries = optionalService(ctx, 'loader', scanner.warn)?.entries?.()
-    if (entries?.[Symbol.iterator]) {
+  // Both services expose Loader entries. Filter by package before reading
+  // config; configuration() would materialize every plugin's profile values.
+  for (const service of ['configEditor', 'loader']) {
+    try {
+      const entries = optionalService(ctx, service, scanner.warn)?.entries?.()
+      if (!entries?.[Symbol.iterator]) continue
       for (const entry of entries) {
         if (scanner.serverEntries >= scanner.limits.maxServers) {
-          scanner.warn('DSH', 'loader', 'scan-limit')
+          scanner.warn('DSH', service, 'scan-limit')
           break
         }
         add(entry)
       }
+    } catch {
+      scanner.warn('DSH', service, 'unavailable-service')
     }
-  } catch {
-    scanner.warn('DSH', 'loader', 'unavailable-service')
   }
   return found
 }
@@ -374,7 +520,8 @@ function fingerprintOf(entry) {
     .sort(([a], [b]) => a.localeCompare(b))
   // Keep credential/cwd/disabled variants distinct. DSH rows always retain
   // their namespace ownership, even when an external config is equivalent.
-  const value = [entry.name, entry.transport, entry.url, entry.command, entry.args, record(entry.env), record(entry.headers, true), entry.cwd, entry.disabled, entry.source === 'DSH' ? entry.sourcePath : null]
+  const value = [entry.name, entry.transport, entry.url, entry.command, entry.args, record(entry.env), record(entry.headers, true), entry.cwd, entry.disabled,
+    entry.enabledTools, entry.disabledTools, entry.importBlock?.code, entry.source === 'DSH' || entry.pluginId || entry.importBlock ? entry.sourcePath : null]
   return createHash('sha256').update(JSON.stringify(value)).digest('hex')
 }
 
@@ -384,7 +531,7 @@ export function discoverLocalMcp(ctx, options = {}) {
   const limits = scanLimits(options.limits)
   const warnings = Array.isArray(options.warnings) ? options.warnings : []
   const warn = warningReporter(warnings, limits.maxWarnings)
-  const scanner = new DiscoveryScanner(limits, warn)
+  const scanner = new DiscoveryScanner(limits, warn, options.includeBlocked === true)
   const found = []
   const seen = new Set()
   const pushAll = (entries) => {
@@ -416,8 +563,18 @@ export function discoverLocalMcp(ctx, options = {}) {
     ['Windsurf', join(roaming, 'Windsurf', 'User', 'mcp.json')],
     ['Trae', join(roaming, 'Trae', 'User', 'mcp.json')],
     ['Gemini CLI', join(h, '.gemini', 'settings.json')],
+    ['Antigravity', join(h, '.gemini', 'config', 'mcp_config.json')],
+    ['Antigravity', join(h, '.gemini', 'antigravity', 'mcp_config.json')],
+    ['OpenCode', join(h, '.config', 'opencode', 'opencode.json')],
+    ['OpenCode', join(h, '.config', 'opencode', 'opencode.jsonc')],
+    ['OpenCode', join(h, '.opencode', 'opencode.json')],
     ['OpenCode', join(h, '.opencode', 'mcp.json')],
+    ['GitHub Copilot', join(h, '.copilot', 'mcp-config.json')],
+    ['Kimi', join(h, '.kimi-code', 'mcp.json')],
     ['Kimi', join(roaming, 'kimi-code-app', 'User', 'mcp.json')],
+    ['Pi', join(h, '.pi', 'agent', 'mcp.json')],
+    ['Zed', join(h, '.config', 'zed', 'settings.json')],
+    ['Zed', join(roaming, 'Zed', 'settings.json')],
     ['User', join(h, '.mcp.json')],
     ['User', join(h, 'mcp.json')],
   ]
@@ -426,7 +583,8 @@ export function discoverLocalMcp(ctx, options = {}) {
     pushAll(scanner.json(source, path))
   }
 
-  const codexPath = join(h, '.codex', 'config.toml')
+  const codexRoot = options.codexHome ?? (options.homeDir === undefined && process.env.CODEX_HOME || join(h, '.codex'))
+  const codexPath = join(codexRoot, 'config.toml')
   const codexText = scanner.read(codexPath, 'Codex')
   if (codexText !== null) {
     const servers = parseCodexMcp(codexText)
@@ -442,6 +600,9 @@ export function discoverLocalMcp(ctx, options = {}) {
       }
     }
   }
+  const plugins = codexText === null ? {} : parseCodexPlugins(codexText)
+  if (plugins === null) warn('Codex plugin', codexPath, 'toml-parse')
+  else pushAll(discoverCodexPlugins(codexRoot, plugins, scanner))
 
   for (const root of workspaceRoots(ctx, scanner)) {
     const files = [
@@ -476,6 +637,8 @@ export function discoverLocalMcp(ctx, options = {}) {
   unique.sort((a, b) => {
     const source = String(a.source).localeCompare(String(b.source))
     if (source !== 0) return source
+    const plugin = (a.pluginId || '').localeCompare(b.pluginId || '')
+    if (plugin !== 0) return plugin
     return String(a.name).localeCompare(String(b.name))
   })
   return unique
