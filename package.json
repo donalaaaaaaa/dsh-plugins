@@ -1,0 +1,56 @@
+{
+  "name": "@local/dsh-mcp-manager",
+  "version": "2.2.0",
+  "type": "module",
+  "description": "Left-sidebar manager for Streamable HTTP and stdio MCP server configurations, with safe editing and local config discovery.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/donalaaaaaaa/dsh-plugins.git"
+  },
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./dsh-mcp-manager/index.js",
+    "./client": "./dsh-mcp-manager/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "scripts": {
+    "build": "node dsh-mcp-manager/scripts/build.mjs",
+    "test": "node --test dsh-mcp-manager/test/*.test.js",
+    "check": "node dsh-mcp-manager/scripts/build.mjs && node --test dsh-mcp-manager/test/*.test.js",
+    "check:host-layout": "node dsh-mcp-manager/scripts/check-host-layout.mjs"
+  },
+  "engines": {
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "~3.19.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/schemastery": { "optional": true }
+  },
+  "files": [
+    "dsh-mcp-manager/index.js",
+    "dsh-mcp-manager/client.js",
+    "dsh-mcp-manager/lib/*.js",
+    "dsh-mcp-manager/locale/*.json",
+    "dsh-mcp-manager/icon.svg",
+    "dsh-mcp-manager/DESIGN.md",
+    "dsh-mcp-manager/README.md",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": ["@deepseek-ai/dsh-client-locale"]
+    }
+  }
+}

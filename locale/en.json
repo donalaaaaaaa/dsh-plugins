@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP manager",
+    "description": "Manage Streamable HTTP and stdio MCP servers with smart config paste, on-demand leases, OAuth sign-in, and multi-client local discovery.",
+    "detail": "dsh-mcp-manager/README.md"
+  }
+}

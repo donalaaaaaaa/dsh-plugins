@@ -1,15 +1,16 @@
 {
   "name": "@local/dsh-mcp-manager",
   "version": "2.2.0",
-  "private": true,
   "type": "module",
   "description": "Left-sidebar manager for Streamable HTTP and stdio MCP server configurations, with safe editing and local config discovery.",
+  "icon": "./icon.svg",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
-    "./package.json": "./package.json"
+    "./package.json": "./package.json",
+    "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -18,7 +19,8 @@
     "check:host-layout": "node scripts/check-host-layout.mjs"
   },
   "engines": {
-    "node": ">=24.9.0"
+    "node": ">=24.9.0",
+    "dsh": ">=0.2.2-rc.1 <0.3.0-0"
   },
   "peerDependencies": {
     "@deepseek-ai/schemastery": "~3.19.0"

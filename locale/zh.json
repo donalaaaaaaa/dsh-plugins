@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "MCP 管理",
+    "description": "在侧边栏管理 Streamable HTTP 与 stdio MCP 连接，支持智能粘贴导入、按需唤醒、OAuth 授权与本机多客户端扫描。",
+    "detail": "dsh-mcp-manager/README.md"
+  }
+}

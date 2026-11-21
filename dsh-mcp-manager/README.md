@@ -6,9 +6,17 @@
 
 2.2 版面向官方 DSH `0.2.2-rc.5`，运行环境为 Node.js 24.9 或以上。插件包名为 `@local/dsh-mcp-manager`，profile 条目 ID 为 `local-mcp-manager`。内置管理器使用 `mcp-manager`。侧栏入口和工具名 `mcp_manager` 延续原有用法。[DSH 官方发布](https://github.com/deepseek-ai/deepseek-harness/releases/tag/dsh-v0.2.2-rc.5)
 
-新 web profile 可通过 DSH CLI 安装本地源码包。例如在 Windows 上执行：
+在 DeepSeek Harness 桌面端 **插件管理 → 添加插件 → Git 仓库** 中可直接粘贴以下任一地址安装：
+
+```text
+https://github.com/donalaaaaaaa/dsh-plugins
+https://github.com/donalaaaaaaa/dsh-plugins#path:dsh-mcp-manager
+```
+
+也可通过 DSH CLI 安装 Git 仓库或本地源码包：
 
 ```powershell
+dsh plugin --profile desktop add https://github.com/donalaaaaaaa/dsh-plugins
 dsh plugin --profile web add file:D:/.agent/dsh-plugins/dsh-mcp-manager
 ```
 
